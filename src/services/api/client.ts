@@ -13,40 +13,19 @@ export class ApiError extends Error {
   }
 }
 
+/** Akun cloud selalu owner — fitur staf sudah dihapus. */
 export interface AccountUser {
   id: string
   name: string
   email: string
   avatar_url: string | null
   current_store_id: string | number | null
-  account_role?: 'owner' | 'staff'
-  permissions?: StaffPermission[]
 }
 
 export interface AccountStore {
   id: string | number
   name: string
-  role: string
-  status?: 'active' | 'dismissed' | 'pending'
   logo_ref?: string | null
-}
-
-export const STAFF_PERMISSIONS = ['cashier', 'reports', 'settings', 'products', 'cashflow'] as const
-export const DEFAULT_STAFF_PERMISSIONS: StaffPermission[] = ['cashier', 'reports', 'settings']
-export type StaffPermission = (typeof STAFF_PERMISSIONS)[number]
-
-export interface StaffMember {
-  uid: string
-  name: string
-  email: string
-  role: 'staff' | 'manager'
-  status: 'active' | 'dismissed' | 'pending'
-  permissions: StaffPermission[]
-}
-
-export interface PublicStore {
-  id: string
-  name: string
 }
 
 export interface AuthPayload {
@@ -132,8 +111,8 @@ export class ApiClient {
     return this.request('POST', '/auth/login', { email, password })
   }
 
-  registerEmail(name: string, email: string, password: string, role: 'owner' | 'staff' = 'owner', outletName?: string): Promise<AuthPayload> {
-    return this.request('POST', '/auth/register', { name, email, password, role, outlet_name: outletName })
+  registerEmail(name: string, email: string, password: string, outletName?: string): Promise<AuthPayload> {
+    return this.request('POST', '/auth/register', { name, email, password, outlet_name: outletName })
   }
 
   me(): Promise<{ user: AccountUser; stores: AccountStore[] }> {
@@ -170,30 +149,6 @@ export class ApiClient {
 
   deleteAccount(password: string): Promise<void> {
     return this.request('DELETE', '/auth/account', { password })
-  }
-
-  availableStores(): Promise<{ stores: PublicStore[] }> {
-    return this.request('GET', '/stores/available-for-staff')
-  }
-
-  joinStore(storeId: string): Promise<AuthPayload> {
-    return this.request('POST', `/stores/${storeId}/join`)
-  }
-
-  staff(storeId: string): Promise<{ staff: StaffMember[] }> {
-    return this.request('GET', `/stores/${storeId}/staff`)
-  }
-
-  updateStaff(storeId: string, uid: string, patch: { role?: 'staff' | 'manager'; permissions?: StaffPermission[] }): Promise<StaffMember> {
-    return this.request('PATCH', `/stores/${storeId}/staff/${uid}`, patch)
-  }
-
-  dismissStaff(storeId: string, uid: string): Promise<void> {
-    return this.request('POST', `/stores/${storeId}/staff/${uid}/dismiss`)
-  }
-
-  transferStaff(fromStoreId: string, toStoreId: string, uid: string): Promise<void> {
-    return this.request('POST', `/stores/${fromStoreId}/staff/${uid}/transfer`, { to_store_id: toStoreId })
   }
 
   updateStoreBranding(id: string | number, name: string, logoRef: string | null): Promise<{ store: AccountStore }> {

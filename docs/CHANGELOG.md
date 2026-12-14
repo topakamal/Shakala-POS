@@ -5,6 +5,20 @@ Tiap phase = satu rilis minor.
 
 ## [Unreleased]
 
+### Changed — aplikasi owner-only, fitur staf dihapus
+- Pendaftaran akun kini khusus owner (akun + outlet pertama dibuat sekaligus).
+  Seluruh fitur staf dihapus: pendaftaran staf, persetujuan owner, peran
+  staf/manajer, izin per fitur, bebastugas, dan pindah outlet staf.
+- `firestore.rules` ditulis ulang model owner-only: akses data outlet hanya
+  untuk `owner_id` pada dokumen toko; tidak ada lagi enumerasi outlet publik
+  atau keanggotaan. Daftar outlet diambil dari query `owner_id == uid`,
+  bukan lagi dipercaya dari profil. Sisa dokumen `members` lama hanya bisa
+  di-list & dihapus owner (pembersihan saat hapus/reset outlet).
+- Gerbang email pribadi pada reset data cloud dihapus — reset kini cukup
+  kepemilikan outlet + verifikasi password, berlaku untuk semua owner.
+- CSP hosting: tambah `'wasm-unsafe-eval'` agar sql.js (WebAssembly) tetap
+  jalan di web.
+
 ## [0.3.4] — 2026-09-05
 
 ### Fixed — Recovery sync, retry manual, cashflow lokal, dan keamanan outlet

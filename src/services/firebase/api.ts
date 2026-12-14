@@ -12,7 +12,6 @@ import {
 } from 'firebase/auth'
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -30,16 +29,11 @@ import type {
   AccountStore,
   AccountUser,
   AuthPayload,
-  PublicStore,
-  StaffMember,
-  StaffPermission,
 } from '@/services/api/client'
-import { DEFAULT_STAFF_PERMISSIONS, STAFF_PERMISSIONS } from '@/services/api/client'
 import type { ChangeEnvelope, PullResult, PushResult } from '@/services/sync/types'
 
 const profileRef = (uid: string) => doc(firebaseDb, 'users', uid)
 const storeRef = (id: string) => doc(firebaseDb, 'stores', id)
-const memberRef = (storeId: string, uid: string) => doc(firebaseDb, 'stores', storeId, 'members', uid)
 const entityRef = (storeId: string, entity: string, id: string) =>
   doc(firebaseDb, 'stores', storeId, entity, id)
 
@@ -53,12 +47,17 @@ const EMAIL_VERIFICATION_SETTINGS = {
   handleCodeInApp: false,
 } as const
 
+/**
+ * Profil cloud hanya menyimpan nama + outlet aktif. Daftar outlet TIDAK
+ * dipercaya dari profil — sumber kebenaran adalah query
+ * `stores where owner_id == uid`, ditegakkan juga di firestore.rules.
+ * (Field `stores`/`account_role` pada profil lama adalah warisan fitur staf
+ * yang sudah dihapus; dibersihkan otomatis saat login.)
+ */
 interface ProfileData {
   name: string
   email: string
-  stores: AccountStore[]
   current_store_id: string | null
-  account_role?: 'owner' | 'staff'
 }
 
 function requireUser(): User {
@@ -71,55 +70,53 @@ async function tokenOf(user: User): Promise<string> {
   return getIdToken(user, true)
 }
 
-function userShape(user: User, currentStoreId: string | null, accountRole: 'owner' | 'staff' = 'owner', permissions?: StaffPermission[], profileName?: string): AccountUser {
+function userShape(user: User, currentStoreId: string | null, profileName?: string): AccountUser {
   return {
     id: user.uid,
-    name: profileName?.trim() || user.displayName || user.email?.split('@')[0] || 'Kasir',
+    name: profileName?.trim() || user.displayName || user.email?.split('@')[0] || 'Owner',
     email: user.email || '',
     avatar_url: user.photoURL,
     current_store_id: currentStoreId,
-    account_role: accountRole,
-    permissions: accountRole === 'owner' ? [...STAFF_PERMISSIONS] : permissions ?? [...DEFAULT_STAFF_PERMISSIONS],
   }
+}
+
+/** Outlet yang benar-benar dimiliki user, menurut dokumen toko di server. */
+async function ownedStores(uid: string): Promise<AccountStore[]> {
+  const result = await getDocs(query(collection(firebaseDb, 'stores'), where('owner_id', '==', uid)))
+  return result.docs
+    .map((row) => ({
+      store: {
+        id: row.id,
+        name: String(row.data().name ?? 'Outlet'),
+        logo_ref: (row.data().logo_ref as string | null | undefined) ?? null,
+      } satisfies AccountStore,
+      createdAt: Number(row.data().created_at ?? 0),
+    }))
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .map((row) => row.store)
 }
 
 async function payloadFor(user: User): Promise<AuthPayload> {
   const profile = await getDoc(profileRef(user.uid))
-  const data = profile.data() as Partial<ProfileData> | undefined
-  const profileStores = Array.isArray(data?.stores) ? data.stores : []
-  const stores: AccountStore[] = []
-  let currentPermissions: StaffPermission[] | undefined
-  for (const store of profileStores) {
-    const membership = await getDoc(memberRef(String(store.id), user.uid))
-    const rawStatus = membership.exists() ? String(membership.data()?.status ?? '') : ''
-    const status = rawStatus === 'pending' ? 'pending' : (!membership.exists() || rawStatus === 'dismissed' ? 'dismissed' : 'active')
-    if (membership.exists() && status === 'active' && String(store.id) === String(data?.current_store_id)) {
-      currentPermissions = Array.isArray(membership.data()?.permissions) ? membership.data()?.permissions as StaffPermission[] : [...DEFAULT_STAFF_PERMISSIONS]
-    }
-    // Dokumen outlet hanya boleh dibaca member aktif (atau saat pendaftaran terbuka);
-    // untuk pending/dismissed pakai nama dari profil agar login tidak gagal.
-    const cloudStore = status === 'active' ? await getDoc(storeRef(String(store.id))) : null
-    stores.push({ ...store, ...(cloudStore?.exists() ? { name: String(cloudStore.data()?.name ?? store.name), logo_ref: (cloudStore.data()?.logo_ref as string | null | undefined) ?? null } : {}), status })
+  const data = profile.data() as Partial<ProfileData> & Record<string, unknown> | undefined
+  const stores = await ownedStores(user.uid)
+  const requested = data?.current_store_id
+    ? stores.find((store) => String(store.id) === String(data.current_store_id))
+    : undefined
+  const currentStoreId = requested ? String(requested.id) : stores[0] ? String(stores[0].id) : null
+
+  // Self-heal profil: buat bila belum ada, bersihkan field warisan fitur
+  // staf, dan luruskan outlet aktif bila sudah tidak dimiliki.
+  const hasLegacyFields = !!data && ('stores' in data || 'account_role' in data)
+  if (!profile.exists() || hasLegacyFields || (data?.current_store_id ?? null) !== currentStoreId) {
+    await setDoc(profileRef(user.uid), {
+      name: data?.name?.trim() || user.displayName || user.email?.split('@')[0] || 'Owner',
+      email: user.email || '',
+      current_store_id: currentStoreId,
+    })
   }
-  if (data?.account_role === 'staff') {
-    const candidates = await getDocs(query(collection(firebaseDb, 'stores'), where('staff_signup_enabled', '==', true)))
-    for (const candidate of candidates.docs) {
-      if (stores.some((store) => String(store.id) === candidate.id)) continue
-      const membership = await getDoc(memberRef(candidate.id, user.uid))
-      if (!membership.exists() || membership.data()?.status !== 'active') continue
-      const candidateData = candidate.data()
-      stores.push({ id: candidate.id, name: String(candidateData.name ?? 'Outlet'), role: membership.data()?.role === 'manager' ? 'manager' : 'staff', status: 'active', logo_ref: (candidateData.logo_ref as string | null | undefined) ?? null })
-    }
-  }
-  const active = stores.filter((store) => store.status !== 'dismissed')
-  const requested = data?.current_store_id ? active.find((store) => String(store.id) === String(data.current_store_id)) : null
-  const currentStoreId = requested?.id || active[0]?.id || null
-  if (!currentPermissions && currentStoreId && data?.account_role === 'staff') {
-    const membership = await getDoc(memberRef(String(currentStoreId), user.uid))
-    const permissions = membership.data()?.permissions
-    currentPermissions = Array.isArray(permissions) ? permissions as StaffPermission[] : [...DEFAULT_STAFF_PERMISSIONS]
-  }
-  return { token: await tokenOf(user), user: userShape(user, currentStoreId == null ? null : String(currentStoreId), data?.account_role ?? 'owner', currentPermissions, data?.name), stores }
+
+  return { token: await tokenOf(user), user: userShape(user, currentStoreId, data?.name), stores }
 }
 
 export class FirebaseApiClient {
@@ -133,30 +130,19 @@ export class FirebaseApiClient {
     return payloadFor(credential.user)
   }
 
-  async registerEmail(name: string, email: string, password: string, accountRole: 'owner' | 'staff' = 'owner', outletName = ''): Promise<AuthPayload> {
+  /** Pendaftaran khusus owner: akun + outlet pertama dibuat sekaligus. */
+  async registerEmail(name: string, email: string, password: string, outletName = ''): Promise<AuthPayload> {
     const credential = await createUserWithEmailAndPassword(firebaseAuth, email, password)
-    if (accountRole === 'staff') {
-      await setDoc(profileRef(credential.user.uid), {
-        name: name.trim() || 'Staf', email, account_role: 'staff', stores: [], current_store_id: null,
-      })
-      await sendEmailVerification(credential.user, EMAIL_VERIFICATION_SETTINGS)
-      await signOut(firebaseAuth)
-      throw new Error('Pendaftaran berhasil. Silakan klik tautan verifikasi di email sebelum masuk.')
-    }
     const storeId = crypto.randomUUID()
-    const store: AccountStore = { id: storeId, name: outletName.trim() || 'Outlet baru', role: 'owner' }
     await setDoc(storeRef(storeId), {
-      name: store.name,
+      name: outletName.trim() || 'Outlet baru',
       owner_id: credential.user.uid,
-      created_at: Date.now(), staff_signup_enabled: false,
+      created_at: Date.now(),
     })
-    await setDoc(memberRef(storeId, credential.user.uid), { role: 'owner', uid: credential.user.uid, status: 'active', name: name.trim() || 'Owner', email, permissions: STAFF_PERMISSIONS })
     await setDoc(profileRef(credential.user.uid), {
-      name: name.trim() || 'Kasir',
+      name: name.trim() || 'Owner',
       email,
-      stores: [store],
       current_store_id: storeId,
-      account_role: 'owner',
     })
     await sendEmailVerification(credential.user, EMAIL_VERIFICATION_SETTINGS)
     await signOut(firebaseAuth)
@@ -172,144 +158,41 @@ export class FirebaseApiClient {
   }
 
   async stores(): Promise<{ stores: AccountStore[] }> {
-    const profile = await getDoc(profileRef(requireUser().uid))
-    const data = profile.data() as Partial<ProfileData> | undefined
-    return { stores: Array.isArray(data?.stores) ? data.stores : [] }
+    return { stores: await ownedStores(requireUser().uid) }
   }
 
   async createStore(name: string): Promise<{ store: AccountStore; stores: AccountStore[] }> {
     const user = requireUser()
-    const profileDoc = await getDoc(profileRef(user.uid))
-    if (profileDoc.data()?.account_role === 'staff') throw new Error('Akun staf tidak dapat membuat outlet baru.')
-    const profile = await this.stores()
-    const store: AccountStore = { id: crypto.randomUUID(), name: name.trim(), role: 'owner' }
-    await setDoc(storeRef(String(store.id)), { name: store.name, owner_id: user.uid, created_at: Date.now(), staff_signup_enabled: false })
-    await setDoc(memberRef(String(store.id), user.uid), { role: 'owner', uid: user.uid, status: 'active', name: user.displayName || 'Owner', email: user.email || '', permissions: STAFF_PERMISSIONS })
-    const stores = [...profile.stores, store]
-    await updateDoc(profileRef(user.uid), { stores, current_store_id: String(store.id) })
-    return { store, stores }
-  }
-
-  async availableStores(): Promise<{ stores: PublicStore[] }> {
-    requireUser()
-    const result = await getDocs(query(collection(firebaseDb, 'stores'), where('staff_signup_enabled', '==', true)))
-    return { stores: result.docs.map((row) => ({ id: row.id, name: String(row.data().name ?? 'Outlet') })).sort((a, b) => a.name.localeCompare(b.name)) }
-  }
-
-  async joinStore(storeId: string): Promise<AuthPayload> {
-    const user = requireUser()
-    const store = await getDoc(storeRef(storeId))
-    if (!store.exists() || store.data()?.staff_signup_enabled !== true) throw new Error('Outlet tidak tersedia untuk pendaftaran staf.')
-    // Pendaftaran mandiri HANYA sebagai 'pending' — tanpa persetujuan owner,
-    // pendaftar tidak punya akses apa pun (ditegakkan juga di firestore.rules).
-    const profile = await this.stores()
-    const nextStore: AccountStore = { id: storeId, name: String(store.data()?.name ?? 'Outlet'), role: 'staff', status: 'pending' }
-    const stores = [...profile.stores.filter((item) => String(item.id) !== storeId), nextStore]
-    await setDoc(memberRef(storeId, user.uid), {
-      uid: user.uid, role: 'staff', status: 'pending', name: user.displayName || user.email?.split('@')[0] || 'Staf', email: user.email || '', permissions: [],
-    })
-    await updateDoc(profileRef(user.uid), { stores, current_store_id: null, account_role: 'staff' })
-    return payloadFor(user)
-  }
-
-  async staff(storeId: string): Promise<{ staff: StaffMember[]; staff_signup_enabled: boolean }> {
-    await this.requireOwner(storeId)
-    const store = await getDoc(storeRef(storeId))
-    const result = await getDocs(collection(firebaseDb, 'stores', storeId, 'members'))
-    const staff: StaffMember[] = result.docs.filter((row) => row.data().role !== 'owner').map((row): StaffMember => {
-      const data = row.data()
-      const status = data.status === 'dismissed' ? 'dismissed' : data.status === 'pending' ? 'pending' : 'active'
-      return { uid: row.id, name: String(data.name ?? 'Staf'), email: String(data.email ?? ''), role: data.role === 'manager' ? 'manager' : 'staff', status, permissions: Array.isArray(data.permissions) ? data.permissions.filter((p): p is StaffPermission => STAFF_PERMISSIONS.includes(p)) : [...DEFAULT_STAFF_PERMISSIONS] }
-    })
-    return { staff, staff_signup_enabled: store.data()?.staff_signup_enabled === true }
-  }
-
-  async approveStaff(storeId: string, uid: string): Promise<StaffMember> {
-    await this.requireOwner(storeId)
-    const reference = memberRef(storeId, uid)
-    const current = await getDoc(reference)
-    if (!current.exists() || current.data()?.role === 'owner') throw new Error('Staf tidak ditemukan.')
-    if (current.data()?.status !== 'pending') throw new Error('Hanya pendaftar berstatus menunggu yang bisa disetujui.')
-    const rawPermissions: unknown = current.data()?.permissions
-    const permissions = Array.isArray(rawPermissions) && rawPermissions.length
-      ? rawPermissions.filter((p): p is StaffPermission => STAFF_PERMISSIONS.includes(p as StaffPermission))
-      : [...DEFAULT_STAFF_PERMISSIONS]
-    await updateDoc(reference, { status: 'active', permissions })
-    const data = current.data() ?? {}
-    return { uid, name: String(data.name ?? 'Staf'), email: String(data.email ?? ''), role: data.role === 'manager' ? 'manager' : 'staff', status: 'active', permissions }
-  }
-
-  async setStaffSignupEnabled(storeId: string, enabled: boolean): Promise<void> {
-    await this.requireOwner(storeId)
-    await updateDoc(storeRef(storeId), { staff_signup_enabled: enabled })
-  }
-
-  async updateStaff(storeId: string, uid: string, patch: { role?: 'staff' | 'manager'; permissions?: StaffPermission[] }): Promise<StaffMember> {
-    await this.requireOwner(storeId)
-    const reference = memberRef(storeId, uid)
-    const current = await getDoc(reference)
-    if (!current.exists() || current.data()?.role === 'owner') throw new Error('Staf tidak ditemukan.')
-    await updateDoc(reference, { ...patch, permissions: patch.permissions ?? current.data()?.permissions ?? DEFAULT_STAFF_PERMISSIONS })
-    const data: Record<string, unknown> = { ...current.data(), ...patch }
-    const nextStatus = data.status === 'dismissed' ? 'dismissed' : data.status === 'pending' ? 'pending' : 'active'
-    return { uid, name: String(data.name ?? 'Staf'), email: String(data.email ?? ''), role: data.role === 'manager' ? 'manager' : 'staff', status: nextStatus, permissions: Array.isArray(data.permissions) ? data.permissions as StaffPermission[] : [...DEFAULT_STAFF_PERMISSIONS] }
-  }
-
-  async dismissStaff(storeId: string, uid: string): Promise<void> {
-    await this.requireOwner(storeId)
-    const reference = memberRef(storeId, uid)
-    const current = await getDoc(reference)
-    if (!current.exists() || current.data()?.role === 'owner') throw new Error('Staf tidak ditemukan.')
-    await updateDoc(reference, { status: 'dismissed', dismissed_at: Date.now() })
-  }
-
-  async transferStaff(fromStoreId: string, toStoreId: string, uid: string): Promise<void> {
-    await this.requireOwner(fromStoreId)
-    await this.requireOwner(toStoreId)
-    if (fromStoreId === toStoreId) throw new Error('Outlet tujuan harus berbeda.')
-    const source = await getDoc(memberRef(fromStoreId, uid))
-    const targetStore = await getDoc(storeRef(toStoreId))
-    if (!source.exists() || source.data()?.role === 'owner') throw new Error('Staf tidak ditemukan.')
-    if (!targetStore.exists()) throw new Error('Outlet tujuan tidak ditemukan.')
-    const sourceData = source.data() ?? {}
-    // Tulis dokumen member yang bersih (tanpa spread) agar lolos whitelist keys di rules.
-    await setDoc(memberRef(toStoreId, uid), {
-      uid,
-      role: sourceData.role === 'manager' ? 'manager' : 'staff',
-      status: 'active',
-      name: String(sourceData.name ?? 'Staf'),
-      email: String(sourceData.email ?? ''),
-      permissions: Array.isArray(sourceData.permissions) ? sourceData.permissions.filter((p): p is StaffPermission => STAFF_PERMISSIONS.includes(p)) : [...DEFAULT_STAFF_PERMISSIONS],
-    })
-    await deleteDoc(memberRef(fromStoreId, uid))
+    const store: AccountStore = { id: crypto.randomUUID(), name: name.trim(), logo_ref: null }
+    await setDoc(storeRef(String(store.id)), { name: store.name, owner_id: user.uid, created_at: Date.now() })
+    await updateDoc(profileRef(user.uid), { current_store_id: String(store.id) })
+    return { store, stores: await ownedStores(user.uid) }
   }
 
   async updateStoreBranding(id: string | number, name: string, logoRef: string | null): Promise<{ store: AccountStore }> {
-    const user = await this.requireOwner(String(id))
-    const profile = await this.stores()
-    const existing = profile.stores.find((store) => String(store.id) === String(id))
-    if (!existing) throw new Error('Toko tidak ditemukan.')
-    const store: AccountStore = { ...existing, name: name.trim(), logo_ref: logoRef }
+    await this.requireOwner(String(id))
+    const store: AccountStore = { id: String(id), name: name.trim(), logo_ref: logoRef }
     await updateDoc(storeRef(String(id)), { name: store.name, logo_ref: logoRef })
-    await updateDoc(profileRef(user.uid), { stores: profile.stores.map((item) => String(item.id) === String(id) ? store : item) })
     return { store }
   }
 
   async renameStore(id: string | number, name: string): Promise<{ store: AccountStore }> {
-    const user = requireUser()
-    const profile = await this.stores()
-    const existing = profile.stores.find((store) => String(store.id) === String(id))
-    if (!existing) throw new Error('Toko tidak ditemukan.')
-    const store = { ...existing, name: name.trim() }
-    await updateDoc(storeRef(String(id)), { name: store.name })
-    await updateDoc(profileRef(user.uid), { stores: profile.stores.map((item) => item.id === existing.id ? store : item) })
-    return { store }
+    await this.requireOwner(String(id))
+    await updateDoc(storeRef(String(id)), { name: name.trim() })
+    const fresh = await getDoc(storeRef(String(id)))
+    return {
+      store: {
+        id: String(id),
+        name: String(fresh.data()?.name ?? name.trim()),
+        logo_ref: (fresh.data()?.logo_ref as string | null | undefined) ?? null,
+      },
+    }
   }
 
   private async requireOwner(storeId: string): Promise<User> {
     const user = requireUser()
     const store = await getDoc(storeRef(storeId))
-    if (!store.exists() || store.data()?.owner_id !== user.uid) throw new Error('Hanya owner yang dapat melakukan tindakan ini.')
+    if (!store.exists() || store.data()?.owner_id !== user.uid) throw new Error('Outlet ini bukan milik akun Anda.')
     return user
   }
 
@@ -319,6 +202,8 @@ export class FirebaseApiClient {
       const rows = await getDocs(collection(firebaseDb, 'stores', storeId, entity))
       refs.push(...rows.docs.map((row) => row.ref))
     }
+    // Sisa dokumen staf versi lama ikut dibersihkan (rules hanya mengizinkan
+    // owner me-list & menghapusnya).
     const members = await getDocs(collection(firebaseDb, 'stores', storeId, 'members'))
     refs.push(...members.docs.map((row) => row.ref))
     if (includeStore) refs.push(storeRef(storeId))
@@ -338,31 +223,28 @@ export class FirebaseApiClient {
 
   async deleteStore(id: string | number): Promise<{ stores: AccountStore[]; currentStoreId: string | null }> {
     const user = await this.requireOwner(String(id))
-    const profile = await this.stores()
-    if (!profile.stores.some((store) => String(store.id) === String(id))) throw new Error('Outlet tidak ditemukan.')
     await this.deleteStoreChildren(String(id), true)
-    const stores = profile.stores.filter((store) => String(store.id) !== String(id))
+    const stores = await ownedStores(user.uid)
     const currentStoreId = stores[0] ? String(stores[0].id) : null
-    await updateDoc(profileRef(user.uid), { stores, current_store_id: currentStoreId })
+    await updateDoc(profileRef(user.uid), { current_store_id: currentStoreId })
     return { stores, currentStoreId }
   }
 
+  /** Hapus permanen semua outlet milik akun ini. Wajib verifikasi password. */
   async resetStore(storeId: string, password: string): Promise<void> {
     const user = await this.requireOwner(storeId)
-    if (user.email?.toLowerCase() !== 'ktopa58@gmail.com') throw new Error('Reset data cloud hanya tersedia untuk akun utama.')
     if (!user.email) throw new Error('Akun ini tidak menggunakan login email dan password.')
     await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, password))
-    const owned = await getDocs(query(collection(firebaseDb, 'stores'), where('owner_id', '==', user.uid)))
-    const storeIds = Array.from(new Set([storeId, ...owned.docs.map((row) => row.id)]))
-    for (const id of storeIds) await this.deleteStoreChildren(id, true)
-    await updateDoc(profileRef(user.uid), { stores: [], current_store_id: null })
+    const owned = await ownedStores(user.uid)
+    for (const store of owned) await this.deleteStoreChildren(String(store.id), true)
+    await updateDoc(profileRef(user.uid), { current_store_id: null })
   }
 
   async deleteAccount(password: string): Promise<void> {
     const user = requireUser()
     if (!user.email) throw new Error('Akun ini tidak menggunakan login email dan password.')
     await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, password))
-    // Profil, membership, dan seluruh aktivitas sengaja dipertahankan sebagai jejak audit.
+    // Profil dan seluruh aktivitas sengaja dipertahankan sebagai jejak audit.
     await setDoc(profileRef(user.uid), {
       account_deleted: true,
       deleted_at: Date.now(),

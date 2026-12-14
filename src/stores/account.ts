@@ -14,9 +14,6 @@ import {
   type AccountUser,
   type AccountStore,
   type AuthPayload,
-  type PublicStore,
-  type StaffMember,
-  type StaffPermission,
 } from '@/services/api/client'
 import { ENV_API_BASE_URL } from '@/services/api/config'
 import { signInWithGoogle, signOutGoogle } from '@/services/auth/google'
@@ -36,7 +33,7 @@ import type { ChangeEnvelope, PullResult, PushResult } from '@/services/sync/typ
 
 interface PosCloudApi {
   loginEmail(email: string, password: string): Promise<AuthPayload>
-  registerEmail(name: string, email: string, password: string, role: 'owner' | 'staff', outletName?: string): Promise<AuthPayload>
+  registerEmail(name: string, email: string, password: string, outletName?: string): Promise<AuthPayload>
   loginGoogle(idToken: string): Promise<AuthPayload>
   logout(): Promise<void>
   createStore(name: string): Promise<{ store: AccountStore; stores: AccountStore[] }>
@@ -45,14 +42,6 @@ interface PosCloudApi {
   deleteStore(id: string | number): Promise<{ stores: AccountStore[]; currentStoreId: string | null }>
   resetStore(storeId: string, password: string): Promise<void>
   deleteAccount(password: string): Promise<void>
-  availableStores(): Promise<{ stores: PublicStore[] }>
-  joinStore(storeId: string): Promise<AuthPayload>
-  staff(storeId: string): Promise<{ staff: StaffMember[]; staff_signup_enabled?: boolean }>
-  updateStaff(storeId: string, uid: string, patch: { role?: 'staff' | 'manager'; permissions?: StaffPermission[] }): Promise<StaffMember>
-  dismissStaff(storeId: string, uid: string): Promise<void>
-  approveStaff?(storeId: string, uid: string): Promise<StaffMember>
-  setStaffSignupEnabled?(storeId: string, enabled: boolean): Promise<void>
-  transferStaff(fromStoreId: string, toStoreId: string, uid: string): Promise<void>
   updateStoreBranding(id: string | number, name: string, logoRef: string | null): Promise<{ store: AccountStore }>
   syncPush(changes: ChangeEnvelope[]): Promise<PushResult>
   syncPull(entity: string, since: number): Promise<PullResult>
@@ -82,9 +71,6 @@ export const useAccountStore = defineStore('account', () => {
   const token = ref<string | null>(null)
   const user = ref<AccountUser | null>(null)
   const stores = ref<AccountStore[]>([])
-  const availableStoreOptions = ref<PublicStore[]>([])
-  const staffMembers = ref<StaffMember[]>([])
-  const staffSignupEnabled = ref(false)
   const currentStoreId = ref<string | null>(null)
   const status = ref<'idle' | 'loading'>('idle')
   const error = ref<string | null>(null)
@@ -93,12 +79,6 @@ export const useAccountStore = defineStore('account', () => {
   const currentStore = computed(
     () => stores.value.find((s) => String(s.id) === currentStoreId.value) ?? null,
   )
-  function hasPermission(permission: StaffPermission): boolean {
-    // Permission hanya membatasi akun staf cloud. Pengguna lokal dan owner
-    // tetap dapat memakai seluruh fitur aplikasi.
-    return !user.value || user.value.account_role === 'owner' || user.value.permissions?.includes(permission) === true
-  }
-
   function repo() {
     return new SettingsRepository(getDb())
   }
@@ -129,7 +109,7 @@ export const useAccountStore = defineStore('account', () => {
   const api: PosCloudApi = useFirebase
     ? {
         loginEmail: (email, password) => firebaseApi.loginEmail(email, password),
-        registerEmail: (name, email, password, role, outletName) => firebaseApi.registerEmail(name, email, password, role, outletName),
+        registerEmail: (name, email, password, outletName) => firebaseApi.registerEmail(name, email, password, outletName),
         loginGoogle: async () => {
           throw new Error('Login Google Firebase belum diaktifkan. Gunakan email dan password.')
         },
@@ -140,14 +120,6 @@ export const useAccountStore = defineStore('account', () => {
         deleteStore: (id) => firebaseApi.deleteStore(id),
         resetStore: (storeId, password) => firebaseApi.resetStore(storeId, password),
         deleteAccount: (password) => firebaseApi.deleteAccount(password),
-        availableStores: () => firebaseApi.availableStores(),
-        joinStore: (storeId) => firebaseApi.joinStore(storeId),
-        staff: (storeId) => firebaseApi.staff(storeId),
-        updateStaff: (storeId, uid, patch) => firebaseApi.updateStaff(storeId, uid, patch),
-        dismissStaff: (storeId, uid) => firebaseApi.dismissStaff(storeId, uid),
-        approveStaff: (storeId, uid) => firebaseApi.approveStaff(storeId, uid),
-        setStaffSignupEnabled: (storeId, enabled) => firebaseApi.setStaffSignupEnabled(storeId, enabled),
-        transferStaff: (fromStoreId, toStoreId, uid) => firebaseApi.transferStaff(fromStoreId, toStoreId, uid),
         updateStoreBranding: (id, name, logoRef) => firebaseApi.updateStoreBranding(id, name, logoRef),
         syncPush: (changes) => {
           if (!currentStoreId.value) throw new Error('Toko Firebase belum dipilih.')
@@ -229,62 +201,12 @@ export const useAccountStore = defineStore('account', () => {
     return withLogin(() => api.loginEmail(email, password))
   }
 
-  function registerEmail(name: string, email: string, password: string, role: 'owner' | 'staff' = 'owner', outletName?: string): Promise<boolean> {
-    return withLogin(() => api.registerEmail(name, email, password, role, outletName))
-  }
-
-  async function loadAvailableStores(): Promise<void> {
-    try { availableStoreOptions.value = (await api.availableStores()).stores } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
-  }
-
-  async function joinStore(id: string): Promise<boolean> {
-    try { await applyAuth(await api.joinStore(id)); availableStoreOptions.value = []; return true } catch (e) { error.value = e instanceof Error ? e.message : String(e); return false }
-  }
-
-  async function loadStaff(): Promise<void> {
-    if (!currentStoreId.value || user.value?.account_role !== 'owner') { staffMembers.value = []; return }
-    try {
-      const res = await api.staff(currentStoreId.value)
-      staffMembers.value = res.staff
-      staffSignupEnabled.value = res.staff_signup_enabled === true
-    } catch (e) { error.value = e instanceof Error ? e.message : String(e) }
-  }
-
-  async function approveStaff(uid: string): Promise<boolean> {
-    if (!currentStoreId.value || !api.approveStaff) return false
-    try { const next = await api.approveStaff(currentStoreId.value, uid); const i = staffMembers.value.findIndex((m) => m.uid === uid); if (i >= 0) staffMembers.value[i] = next; return true } catch (e) { error.value = e instanceof Error ? e.message : String(e); return false }
-  }
-
-  async function setStaffSignupEnabled(enabled: boolean): Promise<boolean> {
-    if (!currentStoreId.value || !api.setStaffSignupEnabled) return false
-    try { await api.setStaffSignupEnabled(currentStoreId.value, enabled); staffSignupEnabled.value = enabled; return true } catch (e) { error.value = e instanceof Error ? e.message : String(e); return false }
-  }
-
-  async function updateStaff(uid: string, patch: { role?: 'staff' | 'manager'; permissions?: StaffPermission[] }): Promise<boolean> {
-    if (!currentStoreId.value) return false
-    try { const next = await api.updateStaff(currentStoreId.value, uid, patch); const i = staffMembers.value.findIndex((m) => m.uid === uid); if (i >= 0) staffMembers.value[i] = next; return true } catch (e) { error.value = e instanceof Error ? e.message : String(e); return false }
-  }
-
-  async function dismissStaff(uid: string): Promise<boolean> {
-    if (!currentStoreId.value) return false
-    try { await api.dismissStaff(currentStoreId.value, uid); const member = staffMembers.value.find((m) => m.uid === uid); if (member) member.status = 'dismissed'; return true } catch (e) { error.value = e instanceof Error ? e.message : String(e); return false }
-  }
-
-  async function transferStaff(uid: string, toStoreId: string): Promise<boolean> {
-    if (!currentStoreId.value) return false
-    try {
-      await api.transferStaff(currentStoreId.value, toStoreId, uid)
-      const member = staffMembers.value.find((item) => item.uid === uid)
-      if (member) member.status = 'dismissed'
-      return true
-    } catch (e) {
-      error.value = e instanceof Error ? e.message : String(e)
-      return false
-    }
+  function registerEmail(name: string, email: string, password: string, outletName?: string): Promise<boolean> {
+    return withLogin(() => api.registerEmail(name, email, password, outletName))
   }
 
   async function updateStoreBranding(name: string, logoRef: string | null): Promise<boolean> {
-    if (!currentStoreId.value || user.value?.account_role !== 'owner') return false
+    if (!currentStoreId.value) return false
     try {
       const res = await api.updateStoreBranding(currentStoreId.value, name, logoRef)
       const i = stores.value.findIndex((store) => String(store.id) === currentStoreId.value)
@@ -360,7 +282,7 @@ export const useAccountStore = defineStore('account', () => {
     }
   }
 
-  /** Ganti nama outlet (khusus owner). Balik true kalau sukses. */
+  /** Ganti nama outlet milik sendiri. Balik true kalau sukses. */
   async function renameStore(id: string | number, name: string): Promise<boolean> {
     error.value = null
     try {
@@ -415,10 +337,6 @@ export const useAccountStore = defineStore('account', () => {
       error.value = 'Belum ada outlet aktif.'
       return false
     }
-    if (user.value?.email?.toLowerCase() !== 'ktopa58@gmail.com') {
-      error.value = 'Reset data cloud hanya tersedia untuk akun utama.'
-      return false
-    }
     try {
       return await SyncEngine.duringOutletTransition(async () => {
         await api.resetStore(currentStoreId.value!, password)
@@ -454,8 +372,6 @@ export const useAccountStore = defineStore('account', () => {
     token.value = null
     user.value = null
     stores.value = []
-    availableStoreOptions.value = []
-    staffMembers.value = []
     currentStoreId.value = null
     await repo().setMany({
       [KEYS.user]: '',
@@ -496,28 +412,16 @@ export const useAccountStore = defineStore('account', () => {
     token,
     user,
     stores,
-    availableStoreOptions,
-    staffMembers,
-    staffSignupEnabled,
     currentStoreId,
     status,
     error,
     isAuthenticated,
     currentStore,
-    hasPermission,
     api,
     load,
     setBaseUrl,
     loginEmail,
     registerEmail,
-    loadAvailableStores,
-    joinStore,
-    loadStaff,
-    updateStaff,
-    dismissStaff,
-    approveStaff,
-    setStaffSignupEnabled,
-    transferStaff,
     updateStoreBranding,
     loginGoogle,
     setCurrentStore,

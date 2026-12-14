@@ -1,98 +1,82 @@
 rules_version = '2';
 
+// Di Kasirin — model OWNER-ONLY (fitur staf dihapus).
+// Satu-satunya jalan masuk ke data toko: dokumen toko itu sendiri
+// mencantumkan request.auth.uid sebagai owner_id. Tidak ada keanggotaan,
+// tidak ada pendaftaran staf, tidak ada daftar outlet publik.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() {
       return request.auth != null;
     }
 
-    function storeDoc(storeId) {
-      return get(/databases/$(database)/documents/stores/$(storeId));
-    }
-
-    function memberDoc(storeId) {
-      return get(/databases/$(database)/documents/stores/$(storeId)/members/$(request.auth.uid));
-    }
-
-    // Anggota AKTIF — status wajib 'active'. (Dulu: bug precedence operator
-    // meloloskan owner berstatus nonaktif.)
-    function isActiveMember(storeId) {
-      return signedIn()
-        && exists(/databases/$(database)/documents/stores/$(storeId)/members/$(request.auth.uid))
-        && memberDoc(storeId).data.status == 'active';
-    }
-
-    function isOwner(storeId) {
-      return isActiveMember(storeId) && memberDoc(storeId).data.role == 'owner';
-    }
-
-    function storeOwner(storeId) {
+    // Pemilik toko menurut dokumen toko (bukan menurut profil/klien).
+    function isStoreOwner(storeId) {
       return signedIn()
         && exists(/databases/$(database)/documents/stores/$(storeId))
-        && storeDoc(storeId).data.owner_id == request.auth.uid;
+        && get(/databases/$(database)/documents/stores/$(storeId)).data.owner_id == request.auth.uid;
     }
 
-    // Izin per entitas, ditegakkan di server (dulu: hanya dicek di aplikasi).
-    function hasPerm(storeId, perm) {
-      return isOwner(storeId)
-        || (isActiveMember(storeId)
-          && perm in memberDoc(storeId).data.get('permissions', []));
+    function validStoreDoc(data) {
+      // 'staff_signup_enabled' = field warisan versi lama; ditoleransi agar
+      // update outlet lama tidak ditolak, tapi tidak dibaca siapa pun lagi.
+      return data.keys().hasOnly(['name', 'owner_id', 'created_at', 'logo_ref', 'staff_signup_enabled'])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.created_at is number
+        && (!('logo_ref' in data) || data.logo_ref == null || data.logo_ref is string);
     }
 
     match /stores/{storeId} {
-      // Discovery outlet terbuka tetap boleh dibaca untuk pendaftaran staf.
-      allow read: if isActiveMember(storeId)
-        || (signedIn() && resource.data.staff_signup_enabled == true);
+      // Hanya owner yang bisa membaca outletnya. Query daftar outlet wajib
+      // difilter where('owner_id', '==', uid) — outlet orang lain tidak
+      // pernah bisa dienumerasi.
+      allow read: if signedIn() && resource.data.owner_id == request.auth.uid;
       allow create: if signedIn()
         && request.resource.data.owner_id == request.auth.uid
-        && request.resource.data.staff_signup_enabled == false
-        && request.resource.data.keys().hasOnly(['name', 'owner_id', 'created_at', 'staff_signup_enabled', 'logo_ref']);
-      allow update, delete: if storeOwner(storeId);
+        && validStoreDoc(request.resource.data);
+      // owner_id tidak bisa dipindah/diganti lewat update.
+      allow update: if signedIn()
+        && resource.data.owner_id == request.auth.uid
+        && request.resource.data.owner_id == resource.data.owner_id
+        && validStoreDoc(request.resource.data);
+      allow delete: if signedIn() && resource.data.owner_id == request.auth.uid;
 
+      // Sisa data staf versi lama: owner hanya boleh melihat daftar &
+      // menghapusnya (pembersihan saat hapus/reset outlet). Tidak bisa
+      // dibuat atau diubah lagi.
       match /members/{userId} {
-        allow read: if isActiveMember(storeId) || (signedIn() && userId == request.auth.uid);
-        allow create: if (storeOwner(storeId)
-            && request.resource.data.uid == userId
-            && request.resource.data.keys().hasOnly(['uid', 'role', 'status', 'name', 'email', 'permissions'])
-            && request.resource.data.role in ['staff', 'manager']
-            && request.resource.data.status in ['active', 'dismissed', 'pending']
-            && request.resource.data.permissions is list)
-          // Pendaftaran mandiri: HANYA sebagai 'pending', tanpa permissions.
-          // Tanpa persetujuan owner, pendaftar tidak bisa baca/tulis apa pun.
-          || (signedIn() && userId == request.auth.uid
-            && storeDoc(storeId).data.staff_signup_enabled == true
-            && request.resource.data.keys().hasOnly(['uid', 'role', 'status', 'name', 'email', 'permissions'])
-            && request.resource.data.uid == request.auth.uid
-            && request.resource.data.role == 'staff'
-            && request.resource.data.status == 'pending'
-            && request.resource.data.permissions == []);
-        // Hanya owner yang boleh mengubah/menghapus; dokumen owner tak tersentuh.
-        allow update: if storeOwner(storeId)
-          && resource.data.role != 'owner'
-          && request.resource.data.uid == resource.data.uid
-          && request.resource.data.role in ['staff', 'manager']
-          && request.resource.data.status in ['active', 'dismissed', 'pending']
-          && request.resource.data.permissions is list
-          && request.resource.data.keys().hasOnly(['uid', 'role', 'status', 'name', 'email', 'permissions', 'dismissed_at', 'transferred_at']);
-        allow delete: if storeOwner(storeId) && resource.data.role != 'owner';
+        allow list, delete: if isStoreOwner(storeId);
       }
 
-      // Hak akses per entitas (dulu: satu aturan 'member' untuk semua subkoleksi).
-      match /categories/{entityId}          { allow read, write: if hasPerm(storeId, 'products'); }
-      match /products/{entityId}            { allow read, write: if hasPerm(storeId, 'products'); }
-      match /media/{entityId}               { allow read, write: if hasPerm(storeId, 'products'); }
-      match /cashier_sessions/{entityId}    { allow read: if hasPerm(storeId, 'cashier') || hasPerm(storeId, 'reports'); allow write: if hasPerm(storeId, 'cashier'); }
-      match /sales/{entityId}               { allow read: if hasPerm(storeId, 'cashier') || hasPerm(storeId, 'reports'); allow write: if hasPerm(storeId, 'cashier'); }
-      match /sale_items/{entityId}          { allow read: if hasPerm(storeId, 'cashier') || hasPerm(storeId, 'reports'); allow write: if hasPerm(storeId, 'cashier'); }
-      match /cashflow_categories/{entityId} { allow read, write: if hasPerm(storeId, 'cashflow'); }
-      match /cashflow_entries/{entityId}    { allow read, write: if hasPerm(storeId, 'cashflow'); }
+      // Data bisnis outlet: hanya owner, hanya subkoleksi yang dikenal.
+      match /categories/{entityId}          { allow read, write: if isStoreOwner(storeId); }
+      match /products/{entityId}            { allow read, write: if isStoreOwner(storeId); }
+      match /media/{entityId}               { allow read, write: if isStoreOwner(storeId); }
+      match /cashier_sessions/{entityId}    { allow read, write: if isStoreOwner(storeId); }
+      match /sales/{entityId}               { allow read, write: if isStoreOwner(storeId); }
+      match /sale_items/{entityId}          { allow read, write: if isStoreOwner(storeId); }
+      match /cashflow_categories/{entityId} { allow read, write: if isStoreOwner(storeId); }
+      match /cashflow_entries/{entityId}    { allow read, write: if isStoreOwner(storeId); }
     }
 
     match /users/{userId} {
       allow read: if signedIn() && request.auth.uid == userId;
+      // Profil hanya untuk nama + outlet aktif. Daftar outlet TIDAK lagi
+      // dipercaya dari profil (sumber kebenaran: query owner_id), jadi
+      // memanipulasi profil tidak memberi akses ke outlet siapa pun.
+      // 'stores' & 'account_role' = field warisan, ditoleransi, diabaikan.
       allow write: if signedIn() && request.auth.uid == userId
-        && request.resource.data.keys().hasOnly(['name', 'email', 'stores', 'current_store_id', 'account_role', 'account_deleted', 'deleted_at'])
-        && request.resource.data.account_role in ['owner', 'staff'];
+        && request.resource.data.keys().hasOnly(['name', 'email', 'current_store_id', 'account_deleted', 'deleted_at', 'stores', 'account_role'])
+        && (!('name' in request.resource.data)
+          || (request.resource.data.name is string && request.resource.data.name.size() <= 100))
+        && (!('email' in request.resource.data)
+          || (request.resource.data.email is string
+            && request.resource.data.email.lower() == request.auth.token.email.lower()))
+        && (!('current_store_id' in request.resource.data)
+          || request.resource.data.current_store_id == null
+          || request.resource.data.current_store_id is string);
     }
   }
 }

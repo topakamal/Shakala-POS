@@ -40,16 +40,9 @@ const menu = [
   { to: '/settings', label: 'Akun & Setelan', desc: 'Login, PIN, toko', icon: UserCog },
 ]
 
-const headerName = computed(() => account.isAuthenticated && account.user?.account_role === 'staff' ? (account.currentStore?.name || storeName.value) : (account.isAuthenticated ? 'Di Kasirin' : storeName.value))
-const headerOwner = computed(() => account.isAuthenticated ? (account.user?.account_role === 'staff' ? (account.user.name || 'Staf') : (account.user?.name || storeOwner.value)) : storeOwner.value)
+const headerName = computed(() => account.isAuthenticated ? 'Di Kasirin' : storeName.value)
+const headerOwner = computed(() => account.isAuthenticated ? (account.user?.name || storeOwner.value) : storeOwner.value)
 const headerLogo = computed(() => account.isAuthenticated && account.currentStore?.logo_ref ? account.currentStore.logo_ref : storeLogo.value)
-const visibleMenu = computed(() => menu.filter((item) => {
-  if (item.to === '/products') return account.hasPermission('products')
-  if (item.to === '/cashflow') return account.hasPermission('cashflow')
-  if (item.to === '/reports') return account.hasPermission('reports')
-  if (item.to === '/printer' || item.to === '/settings') return account.hasPermission('settings')
-  return account.hasPermission('cashier')
-}))
 watch(headerLogo, (value) => { if (value) void media.ensure([value]) }, { immediate: true })
 </script>
 
@@ -111,7 +104,7 @@ watch(headerLogo, (value) => { if (value) void media.ensure([value]) }, { immedi
       </p>
       <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
         <RouterLink
-          v-for="item in visibleMenu"
+          v-for="item in menu"
           :key="item.to"
           :to="item.to"
           class="group flex flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-sm transition hover:border-primary/40 hover:shadow-md active:scale-[.98]"

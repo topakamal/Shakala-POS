@@ -74,7 +74,7 @@ async function save() {
         note: note.value,
         sessionId: cashier.current?.id ?? null,
         outletName: account.currentStore?.name ?? settings.storeName,
-        actorName: account.user?.account_role === 'staff' ? account.user.name : 'owner',
+        actorName: account.user?.name || 'owner',
       })
     }
     router.back()

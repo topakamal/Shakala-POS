@@ -66,7 +66,7 @@ const operationError = ref<string | null>(null)
 const refreshing = ref(false)
 
 const activityOutletName = computed(() => account.isAuthenticated ? (account.currentStore?.name ?? settings.storeName) : settings.storeName)
-const activityActorName = computed(() => account.isAuthenticated && account.user?.account_role === 'staff' ? account.user.name : 'owner')
+const activityActorName = computed(() => account.user?.name || 'owner')
 
 watch([settings.taxEnabled, settings.taxPercent], () => {
   cart.setTaxPercent(settings.taxEnabled ? settings.taxPercent : 0)
@@ -334,8 +334,8 @@ async function printReceipt() {
   await printer.print(
     buildReceipt(lastResult.value.sale, lastResult.value.items, {
       storeName: activityOutletName.value,
-      storeOwner: account.user?.account_role === 'owner' ? (account.user.name || 'owner') : activityActorName.value,
-      actorName: account.user?.account_role === 'owner' ? (account.user.name || 'owner') : activityActorName.value,
+      storeOwner: activityActorName.value,
+      actorName: activityActorName.value,
       headerMode: settings.receiptHeader,
       logoDataUrl: media.url(settings.storeLogo),
       headerText: settings.receiptHeaderText,

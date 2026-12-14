@@ -88,7 +88,7 @@ export const useCashflowStore = defineStore('cashflow', () => {
     const direction: 'debit' | 'credit' = cat?.type === 'income' ? 'debit' : 'credit'
     const entry = await entryRepo().create({
       outlet_name: input.outletName ?? (account.currentStore?.name ?? settings.storeName),
-      actor_name: input.actorName ?? (account.user?.account_role === 'staff' ? account.user.name : 'owner'),
+      actor_name: input.actorName ?? (account.user?.name || 'owner'),
       category_id: input.categoryId,
       session_id: input.sessionId ?? null,
       direction,
