@@ -30,3 +30,6 @@ dist-ssr
 
 # smoke/dev artifacts
 scripts/*.png
+
+# cache deploy Firebase CLI
+.firebase/
